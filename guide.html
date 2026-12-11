@@ -82,27 +82,43 @@
     </div></div>
   </div>
 
+  <div class="card" id="update" style="margin-top:16px;border:2px solid var(--sapir)">
+    <h2 style="font-size:20px">עדכון הקוד (כשפלג מבקש) · כ-2 דקות</h2>
+    <p>כשיש גרסה חדשה של הקוד (למשל בשביל איפוס התקדמות וסנכרון בין מכשירים), מחליפים אותו בלי לשנות את הכתובת:</p>
+    <ol>
+      <li>פותחים את הגיליון ← <span class="ui">תוספים</span> ← <span class="ui">Apps Script</span>.</li>
+      <li>קודם <b>רושמים בצד את הסיסמה</b> שמופיעה בשורה <code>const ADMIN_KEY = "…"</code>.</li>
+      <li>מוחקים את כל הקוד בעורך (Ctrl+A ואז Delete), לוחצים כאן על <button class="btn btn-primary" id="copyBtn2" style="padding:4px 12px;font-size:14px">📋 העתקת הקוד</button> <span class="small muted" id="copyMsg2"></span> ומדביקים (Ctrl+V).</li>
+      <li>מחזירים את הסיסמה שלך לשורה <code>ADMIN_KEY</code> ושומרים (💾 או Ctrl+S).</li>
+      <li><span class="ui">פריסה</span> ← <span class="ui">ניהול פריסות</span> ← עריכה ✏️ ← בשדה "גרסה" בוחרים <span class="ui">גרסה חדשה</span> ← <span class="ui">פריסה</span>.<br><b>לא</b> ללחוץ על "פריסה חדשה" – זה יוצר כתובת חדשה.</li>
+      <li>אם Google מבקש שוב אישור הרשאות – מאשרים כמו בפעם הראשונה.</li>
+    </ol>
+  </div>
+
   <div class="card" style="margin-top:16px">
     <h2 style="font-size:20px">אחרי החיבור</h2>
     <ul>
-      <li><b>מסך הבקרה:</b> נכנסים לאתר ← <b>"כניסת מפקדת"</b> בתחתית טופס הכניסה ← הסיסמה שבחרת.</li>
+      <li><b>מסך הבקרה:</b> נכנסים לאתר ← <b>"מסך בקרה לסגל"</b> בתחתית טופס הכניסה (או <b>"מסך בקרה"</b> למעלה) ← הסיסמה שבחרת.</li>
       <li>כל הגשה של חניך נרשמת גם כשורה בגיליון (בלשונית "תוצאות"), כך שאפשר לעבוד גם ישירות מהגיליון.</li>
       <li><b>החלפת סיסמה:</b> משנים את השורה בקוד, שומרים, ואז <span class="ui">פריסה</span> ← <span class="ui">ניהול פריסות</span> ← עריכה ✏️ ← גרסה: <span class="ui">גרסה חדשה</span> ← <span class="ui">פריסה</span>. כך הכתובת נשארת אותה כתובת.</li>
+      <li><b>איפוס:</b> במסך הבקרה – "איפוס כללי" לכל החניכים, או לחיצה על שורת חניך ← איפוס נושא אחד או כל הנושאים שלו. ההגשות עוברות ללשונית "ארכיון איפוסים" ולא נמחקות.</li>
       <li>אם חניך מגיש בלי חיבור לאינטרנט, הציון נשמר בטלפון שלו ונשלח אוטומטית כשהחיבור חוזר.</li>
     </ul>
   </div>
 </main>
 <script>
-fetch("apps-script/Code.gs").then(r => r.text()).then(t => {
+fetch("apps-script/Code.gs?v=2", { cache: "no-store" }).then(r => r.text()).then(t => {
   document.getElementById("code").textContent = t;
-  document.getElementById("copyBtn").onclick = async () => {
-    try { await navigator.clipboard.writeText(t); document.getElementById("copyMsg").textContent = "הועתק ✓"; }
+  const copy = msgId => async () => {
+    try { await navigator.clipboard.writeText(t); document.getElementById(msgId).textContent = "הועתק ✓"; }
     catch (e) {
       const r = document.createRange(); r.selectNodeContents(document.getElementById("code"));
       const s = getSelection(); s.removeAllRanges(); s.addRange(r);
-      document.getElementById("copyMsg").textContent = "הקוד סומן – העתיקי עם Ctrl+C";
+      document.getElementById(msgId).textContent = "הקוד סומן (בשלב 3 למעלה) – העתיקי עם Ctrl+C";
     }
   };
+  document.getElementById("copyBtn").onclick = copy("copyMsg");
+  document.getElementById("copyBtn2").onclick = copy("copyMsg2");
 }).catch(() => { document.getElementById("code").textContent = "לא ניתן לטעון את הקוד. בקשי מפלג את הקובץ Code.gs"; });
 </script>
 </body>

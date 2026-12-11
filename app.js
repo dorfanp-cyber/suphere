@@ -59,7 +59,127 @@
   function results(u, tid) { return (u.results && u.results[tid]) || []; }
   function lastScore(u, tid) { const r = results(u, tid); return r.length ? r[r.length - 1].score : null; }
 
+  /* ---------- timer ---------- */
+  const LIMIT_MS = (Number(CFG.QUIZ_MINUTES) || 60) * 60000;
+  const LIMIT_TXT = LIMIT_MS === 3600000 ? "שעה" : Math.round(LIMIT_MS / 60000) + " דקות";
+  let TICK = null;
+  function stopTick() { if (TICK) { clearInterval(TICK); TICK = null; } }
+  function timeLeft(P) { return P && P.start ? P.start + LIMIT_MS - Date.now() : LIMIT_MS; }
+  function fmtLeft(ms) {
+    ms = Math.max(0, ms);
+    const h = Math.floor(ms / 3600000), m = Math.floor((ms % 3600000) / 60000), s = Math.floor((ms % 60000) / 1000);
+    return (h ? h + ":" + String(m).padStart(2, "0") : m) + ":" + String(s).padStart(2, "0");
+  }
+
   /* ---------- backend ---------- */
+  function api(params) {
+    const url = new URL(CFG.SCRIPT_URL);
+    Object.entries(params).forEach(([k, v]) => url.searchParams.set(k, v));
+    url.searchParams.set("t", Date.now());
+    return url.toString();
+  }
+
+  // איפוסים שהמפקדת ביצעה: נמחקות במכשיר התוצאות וההתקדמות שקדמו לאיפוס
+  function applyResets(pn, list) {
+    const u = S.users[pn];
+    if (!u) return false;
+    const seen = u.resetSeen || "";
+    let changed = false, max = seen;
+    list.filter(r => r.ts > seen).forEach(r => {
+      const tids = r.topic === "*" ? TOPICS.map(t => t.id) : [r.topic];
+      const before = Date.parse(r.ts);
+      tids.forEach(tid => {
+        const res = u.results && u.results[tid];
+        if (res) {
+          const keep = res.filter(x => Date.parse(x.ts) >= before);
+          if (keep.length !== res.length) changed = true;
+          if (keep.length) u.results[tid] = keep; else delete u.results[tid];
+        }
+        const P = u.progress && u.progress[tid];
+        if (P && !(P.start >= before)) { delete u.progress[tid]; changed = true; }
+      });
+      S.queue = S.queue.filter(q => !(q.pn === pn && tids.includes(q.topic) && Date.parse(q.ts) < before));
+      if (r.ts > max) max = r.ts;
+    });
+    u.resetSeen = max;
+    save();
+    return changed;
+  }
+  // התשובות מהשרת נשמרות כטקסט: "א|בג||ד" (שאלה ריקה = לא נענתה)
+  function parseAns(str) {
+    const o = {};
+    String(str || "").split("|").forEach((x, k) => { const v = [...x].map(letterIdx).filter(n => n >= 0); if (v.length) o[k] = v; });
+    return o;
+  }
+  // מיזוג הנתונים מהשרת (ציונים והתקדמות לפי מספר אישי) עם מה שבמכשיר
+  function mergeServer(pn, j) {
+    const u = S.users[pn];
+    if (!u) return false;
+    let changed = false;
+    u.results = u.results || {};
+    u.progress = u.progress || {};
+    if (Array.isArray(j.results)) {
+      j.results.forEach(r => {
+        if (!topicById(r.topic)) return;
+        const list = u.results[r.topic] = u.results[r.topic] || [];
+        if (list.some(x => Math.abs(Date.parse(x.ts) - Date.parse(r.ts)) < 1500)) return;
+        list.push({ score: Number(r.score), correct: Number(r.correct), total: Number(r.total), ts: r.ts, attempt: Number(r.attempt) || 1, answers: parseAns(r.answers) });
+        changed = true;
+      });
+      Object.keys(u.results).forEach(k => {
+        u.results[k].sort((a, b) => Date.parse(a.ts) - Date.parse(b.ts));
+        if (!u.results[k].length) delete u.results[k];
+      });
+    }
+    const sp = (j.progress && typeof j.progress === "object") ? j.progress : {};
+    const lastRes = tid => { const l = results(u, tid); return l.length ? Date.parse(l[l.length - 1].ts) : 0; };
+    TOPICS.forEach(({ id }) => {
+      const L = u.progress[id], R = sp[id];
+      let pick = L;
+      if (R && R.answers && (!L || (Number(R.upd) || 0) > (Number(L.upd) || 0))) pick = R;
+      if (pick && pick.start && lastRes(id) >= pick.start) pick = null;   // הושלם במכשיר אחר
+      if (JSON.stringify(pick || null) !== JSON.stringify(L || null)) {
+        changed = true;
+        if (pick) u.progress[id] = pick; else delete u.progress[id];
+      }
+    });
+    save();
+    return changed;
+  }
+  let lastSync = 0;
+  async function syncState(force) {
+    if (!me() || !CFG.SCRIPT_URL || !navigator.onLine) return false;
+    if (!force && Date.now() - lastSync < 20000) return false;
+    lastSync = Date.now();
+    const pn = S.current;
+    try {
+      await flushQueue();
+      const j = await (await fetch(api({ action: "sync", pn }))).json();
+      if (!j || !j.ok || !Array.isArray(j.resets)) return false;
+      const a = applyResets(pn, j.resets);
+      const b = mergeServer(pn, j);
+      return a ? "reset" : b ? "merged" : false;
+    } catch (e) { return false; }
+  }
+  // שמירת ההתקדמות בשרת (כמה שניות אחרי כל שינוי), כדי להמשיך ממכשיר אחר
+  let pushT = null;
+  function markProg(P) {
+    P.upd = Date.now();
+    save();
+    if (!CFG.SCRIPT_URL) return;
+    clearTimeout(pushT);
+    pushT = setTimeout(pushProgress, 1500);
+  }
+  async function pushProgress() {
+    pushT = null;
+    const u = me();
+    if (!u || !CFG.SCRIPT_URL || !navigator.onLine) return;
+    try {
+      await fetch(CFG.SCRIPT_URL, { method: "POST", body: JSON.stringify({ type: "progress", pn: S.current, name: u.name, progress: u.progress || {} }) });
+    } catch (e) { }
+  }
+  document.addEventListener("visibilitychange", () => { if (document.hidden && pushT) { clearTimeout(pushT); pushProgress(); } });
+
   async function flushQueue() {
     if (!CFG.SCRIPT_URL || !S.queue.length || !navigator.onLine) return;
     const pending = S.queue.slice();
@@ -98,6 +218,9 @@
     } else if (location.hash.startsWith("#/admin") && sessionStorage.getItem("suphere_admin")) {
       box.innerHTML = `<button class="btn-ghost" id="admOut">יציאה ממסך הבקרה</button>`;
       $("#admOut").onclick = () => { sessionStorage.removeItem("suphere_admin"); go("#/login"); };
+    } else if (!u && !location.hash.startsWith("#/admin")) {
+      box.innerHTML = `<button class="btn-ghost" id="admTop">📊 מסך בקרה</button>`;
+      $("#admTop").onclick = () => go("#/admin");
     } else box.innerHTML = "";
   }
 
@@ -121,6 +244,7 @@
   window.addEventListener("hashchange", route);
 
   function route() {
+    stopTick();
     closeModal();
     document.body.style.overflow = "";
     const h = location.hash || "#/login";
@@ -140,45 +264,48 @@
 
   /* ---------- login / cover ---------- */
   function renderLogin() {
-    const total = TOPICS.reduce((s, t) => s + questions(t.id).length, 0);
+    const rules = [
+      `לכל שאלון מוקצה פרק זמן של ${LIMIT_TXT} (טיימר יפתח ברגע שתפתח את השאלון)`,
+      "לא ניתן לעצור את השאלון באמצע ולכן אתם חייבים להתחיל ולסיים באותה עת כל שאלון.",
+      "שאלה שאתם לא יודעים, אנו ממליצים לכם לנחש את התשובה ההגיונית ביותר.",
+      "שימו לב לענות על כל השאלות.",
+      "יש לכם את האופציה לסמן שאלות שאתם לא יודעים ולחזור אליהם.",
+      "אין עזרה של הסגל במהלך המבחן."
+    ];
     app.innerHTML = `
-    <section class="cover">
-      <div class="cover-hero">
-        <div class="hero-body">
-          <span class="hero-kicker">🎖️ קורס הכנה לקצונה · לקראת בה"ד 1</span>
-          <div class="hero-title">מבחני מקראות ישראל</div>
-          <div class="hero-name">s<span class="up">UP</span>here</div>
-          <p class="hero-text">כאן מתרגלים את כל נושאי "מקראות ישראל" לפני הכניסה לבה"ד 1. בכל נושא – שאלה אחת בכל פעם, מפת שאלות לקפיצה מהירה, סימון שאלות לחזרה, וציון בסוף. סיימתם את כל 9 הנושאים? מחכה לכם מסך סיכום אישי.</p>
-          <div class="hero-motto">אחריי!<small>הדרך לקצונה מתחילה בהכנה טובה</small></div>
-        </div>
-        <div class="hero-stats">
-          <div><b>9</b>נושאים</div>
-          <div><b>${total}</b>שאלות</div>
-          <div><b>0-100</b>ציון לכל נושא</div>
-        </div>
-        <div class="hero-art" aria-hidden="true">
-          <img class="officer" src="img/officer.jpg" alt="">
-          <div class="badge"><img src="img/sapir.jpg" alt=""></div>
-        </div>
+    <section class="portal">
+      <div class="portal-head">
+        <span class="kicker">⭐ הכנה לקצונה - מערך ספיר</span>
+        <h1 class="portal-title">ברוכים הבאים לפורטל מקראות ישראל במסגרת הכנה לקצונה <span class="name-chip">s<span class="up">UP</span>here</span></h1>
+      </div>
+      <div class="card brief">
+        <p class="lead">לפניכם <b>9 פרקים</b> בהם תבחנו בדומה למבחנים שיהיו לכם בהכנה החילית או ברף 0 בבה"ד 1.</p>
+        <h3>מספר דגשים:</h3>
+        <ol class="rules">${rules.map((r, i) => `<li><span class="num">${i + 1}</span><span>${esc(r)}</span></li>`).join("")}</ol>
+        <div class="signoff">שיהיה לכם בהצלחה<br>סגל ההכנה</div>
+      </div>
+      <div class="card spirit">
+        <div><span class="pill pill-gray">רוח המפקד</span><div class="quote">"ממני תראו וכן תעשו"</div></div>
+        <img src="img/officer.jpg" alt="ציור של קצין מצדיע">
       </div>
       <form class="card login" id="loginForm" novalidate>
-        <h2>כניסת חניכים</h2>
-        <p class="muted" style="margin:0">הזינו שם מלא ומספר אישי כדי להתחיל.</p>
+        <div class="login-ico" aria-hidden="true">🎖️</div>
+        <h2>כניסת חניך/ה</h2>
+        <p class="muted" style="margin:0">הזינו פרטים אישיים כדי להתחיל או להמשיך תרגול</p>
         <div class="field">
           <label for="fName">שם מלא</label>
           <input id="fName" autocomplete="name" placeholder="לדוגמה: ישראל ישראלי" required>
           <div class="err" id="eName"></div>
         </div>
         <div class="field">
-          <label for="fPn">מספר אישי</label>
-          <input id="fPn" inputmode="numeric" pattern="[0-9]*" maxlength="9" placeholder="7 ספרות" autocomplete="off" required>
+          <label for="fPn">מספר אישי (7 ספרות)</label>
+          <input id="fPn" inputmode="numeric" pattern="[0-9]*" maxlength="9" placeholder="לדוגמה: 8765432" autocomplete="off" required>
           <div class="err" id="ePn"></div>
         </div>
-        <button class="btn btn-primary btn-block" type="submit">כניסה ותחילת תרגול ←</button>
-        <p class="privacy">הציונים שלך יוצגו למפקדת הקורס בלבד.</p>
+        <button class="btn btn-dark btn-block" type="submit">כניסה לשאלונים ←</button>
         <div class="login-foot">
-          <span class="small muted">בהצלחה! 💪</span>
-          <button type="button" class="linkbtn" id="adminLink">כניסת מפקדת ←</button>
+          <span class="small muted">📱 מותאם לאייפון ולמחשב</span>
+          <button type="button" class="linkbtn" id="adminLink">מסך בקרה לסגל ←</button>
         </div>
       </form>
     </section>`;
@@ -206,19 +333,55 @@
     S.users[pn].name = name;
     S.current = pn;
     save();
+    lastSync = 0;
     go("#/home");
+  }
+
+  // ציון שאלון (גם בהגשה רגילה וגם כשנגמר הזמן)
+  function gradeTopic(u, tid, P, timeUp) {
+    const t = topicById(tid), qs = questions(tid);
+    let correct = 0; const wrong = []; const answers = [];
+    qs.forEach((q, k) => {
+      const sel = (P.answers[k] || []).slice().sort();
+      answers.push(sel.map(x => LETTERS[x]).join(""));
+      if (sameSet(sel, correctSet(q))) correct++; else wrong.push(k + 1);
+    });
+    const score = Math.round((correct / qs.length) * 100);
+    const attempt = results(u, tid).length + 1;
+    const ts = new Date().toISOString();
+    const rec = { id: uid(), ts, name: u.name, pn: S.current, topic: tid, topicName: t.name, score, correct, total: qs.length, wrong, answers, attempt };
+    u.results = u.results || {};
+    (u.results[tid] = u.results[tid] || []).push({ score, correct, total: qs.length, ts, answers: P.answers, attempt, timeUp: !!timeUp });
+    delete u.progress[tid];
+    save();
+    submitResult(rec);
+  }
+
+  // שאלונים שהזמן שלהם עבר בזמן שהחניך לא היה בהם מוגשים אוטומטית
+  function expireOverdue(u) {
+    let n = 0;
+    TOPICS.forEach(t => {
+      const P = u.progress && u.progress[t.id];
+      if (P && P.start && timeLeft(P) <= 0) { gradeTopic(u, t.id, P, true); n++; }
+    });
+    return n;
   }
 
   /* ---------- home ---------- */
   function renderHome() {
     const u = me();
+    const expired = expireOverdue(u);
+    if (expired) toast(expired > 1 ? "הזמן הסתיים – השאלונים הוגשו אוטומטית" : "הזמן הסתיים – השאלון הוגש אוטומטית");
+    syncState().then(changed => {
+      if (changed && location.hash === "#/home") { renderHome(); if (changed === "reset") toast("ההתקדמות אופסה על ידי סגל ההכנה"); }
+    });
     const doneCount = TOPICS.filter(t => results(u, t.id).length).length;
     const first = u.name.split(" ")[0];
     app.innerHTML = `
       <div class="welcome">
         <div>
           <h1>היי ${esc(first)}, בואו נתחיל 👋</h1>
-          <div class="muted">בחרו נושא. אפשר לצאת באמצע ולחזור – ההתקדמות נשמרת.</div>
+          <div class="muted">בחרו נושא. לכל שאלון ${LIMIT_TXT}, והטיימר ממשיך לרוץ גם אם יוצאים מהשאלון.</div>
         </div>
         <div class="overall">
           <div><b>${doneCount}/9</b> <span class="small muted">נושאים הושלמו</span></div>
@@ -233,12 +396,13 @@
           const n = questions(t.id).length;
           let status;
           if (sc != null) status = `<span class="score" style="color:${scoreColor(sc)}">${sc}</span>`;
+          else if (prog && prog.start) status = `<span class="pill pill-prog">⏱ בתהליך · נותרו ${Math.max(1, Math.ceil(timeLeft(prog) / 60000))} דק'</span>`;
           else if (answered) status = `<span class="pill pill-prog">בתהליך · ${answered}/${n}</span>`;
           else status = `<span class="pill pill-gray">טרם התחיל</span>`;
           return `<button class="topic ${sc != null ? "done" : ""}" data-t="${t.id}">
             <div class="t-top"><div class="ico">${sc != null ? "✅" : t.ico}</div>
               <div><div class="t-num">נושא ${i + 1} · ${n} שאלות</div><div class="t-name">${esc(t.name)}</div></div></div>
-            <div class="t-foot"><span class="small muted">${sc != null ? (CFG.ALLOW_RETAKE ? "לחצו לצפייה / תרגול נוסף" : "הושלם") : "לחצו להתחלה"}</span>${status}</div>
+            <div class="t-foot"><span class="small muted">${sc != null ? (CFG.ALLOW_RETAKE ? "לחצו לצפייה / תרגול נוסף" : "הושלם") : prog && prog.start ? "לחצו להמשך" : "לחצו להתחלה"}</span>${status}</div>
           </button>`;
         }).join("")}
       </div>
@@ -248,12 +412,21 @@
       </div>`;
     app.querySelectorAll(".topic").forEach(b => b.onclick = () => {
       const tid = b.dataset.t;
-      if (lastScore(u, tid) != null) go("#/result/" + tid); else go("#/quiz/" + tid);
+      if (lastScore(u, tid) != null) go("#/result/" + tid);
+      else if (u.progress && u.progress[tid] && u.progress[tid].start) go("#/quiz/" + tid);
+      else startQuiz(tid);
     });
     $("#sumBtn").onclick = () => go("#/summary");
   }
 
   /* ---------- quiz ---------- */
+  function startQuiz(tid, retake) {
+    const t = topicById(tid);
+    confirmBox(retake ? "תרגול נוסף" : "פתיחת השאלון",
+      `<b>${esc(t.name)}</b> · ${questions(tid).length} שאלות<br>לשאלון מוקצה ${LIMIT_TXT}. הטיימר מתחיל עכשיו ולא נעצר, גם אם יוצאים מהשאלון. בסוף הזמן השאלון מוגש אוטומטית.${retake ? "<br>הציון הקודם נשמר, והניסיון החדש יירשם גם הוא." : ""}`,
+      "התחלה ⏱", () => go("#/quiz/" + tid));
+  }
+
   function renderQuiz(tid) {
     const u = me();
     const t = topicById(tid);
@@ -263,15 +436,25 @@
     // שמירת התקדמות לפי מספר שאלה: אם מספר השאלות בנושא השתנה, מתחילים מחדש
     if (u.progress[tid] && u.progress[tid].n != null && u.progress[tid].n !== qs.length) delete u.progress[tid];
     if (u.progress[tid] && u.progress[tid].n == null && tid === "ch9") delete u.progress[tid];
+    if (u.progress[tid] && u.progress[tid].start && timeLeft(u.progress[tid]) <= 0) {
+      gradeTopic(u, tid, u.progress[tid], true);
+      go("#/result/" + tid + "/new");
+      return;
+    }
     const P = u.progress[tid] = u.progress[tid] || { answers: {}, flags: [], idx: 0 };
     P.n = qs.length;
+    if (!P.start) { P.start = Date.now(); markProg(P); }
     if (P.idx >= qs.length) P.idx = 0;
     save();
+    syncState().then(changed => {
+      if (changed && location.hash === "#/quiz/" + tid) route();
+    });
 
     app.innerHTML = `
       <div class="quiz-head">
         <button class="btn btn-light back" id="backBtn" aria-label="חזרה לנושאים">→<span class="lbl"> לנושאים</span></button>
         <h1>${t.ico} ${esc(t.name)}</h1>
+        <div class="timer" id="timer" role="timer" aria-label="זמן שנותר">⏱ <b id="tLeft">${fmtLeft(timeLeft(P))}</b></div>
         <div class="progress-wrap">
           <div class="progress-row"><span id="progTxt"></span><span id="flagTxt" class="muted"></span></div>
           <div class="bar"><i id="progBar"></i></div>
@@ -327,17 +510,17 @@
         if (multi) cur = cur.includes(k) ? cur.filter(x => x !== k) : [...cur, k];
         else cur = [k];
         if (cur.length) P.answers[i] = cur; else delete P.answers[i];
-        save(); render();
+        markProg(P); render();
       });
-      $("#prevBtn").onclick = () => { P.idx = Math.max(0, i - 1); save(); render(); scrollQ(); };
-      const nb = $("#nextBtn"); if (nb) nb.onclick = () => { P.idx = i + 1; save(); render(); scrollQ(); };
+      $("#prevBtn").onclick = () => { P.idx = Math.max(0, i - 1); markProg(P); render(); scrollQ(); };
+      const nb = $("#nextBtn"); if (nb) nb.onclick = () => { P.idx = i + 1; markProg(P); render(); scrollQ(); };
       const fb = $("#finishBtn"); if (fb) fb.onclick = finish;
       $("#flagBtn").onclick = () => {
         P.flags = flagged ? P.flags.filter(x => x !== i) : [...P.flags, i];
-        save(); render();
+        markProg(P); render();
       };
       $("#openMap").onclick = openMap;
-      $("#grid").querySelectorAll(".cell").forEach(c => c.onclick = () => { P.idx = +c.dataset.k; save(); closeMap(); render(); scrollQ(); });
+      $("#grid").querySelectorAll(".cell").forEach(c => c.onclick = () => { P.idx = +c.dataset.k; markProg(P); closeMap(); render(); scrollQ(); });
     };
     const scrollQ = () => { if (window.innerWidth <= 760) window.scrollTo({ top: 0, behavior: "smooth" }); };
     let scrim = null;
@@ -366,27 +549,25 @@
       $("#mOk", m).onclick = () => { closeModal(); grade(); };
       $("#mNo", m).onclick = closeModal;
       const g = $("#mGo", m);
-      if (g) g.onclick = () => { closeModal(); P.idx = unanswered.length ? unanswered[0] : flags[0]; save(); render(); scrollQ(); };
+      if (g) g.onclick = () => { closeModal(); P.idx = unanswered.length ? unanswered[0] : flags[0]; markProg(P); render(); scrollQ(); };
     }
 
-    function grade() {
-      let correct = 0; const wrong = []; const answers = [];
-      qs.forEach((q, k) => {
-        const sel = (P.answers[k] || []).slice().sort();
-        answers.push(sel.map(x => LETTERS[x]).join(""));
-        if (sameSet(sel, correctSet(q))) correct++; else wrong.push(k + 1);
-      });
-      const score = Math.round((correct / qs.length) * 100);
-      const attempt = results(u, tid).length + 1;
-      const rec = { id: uid(), ts: new Date().toISOString(), name: u.name, pn: S.current, topic: tid, topicName: t.name, score, correct, total: qs.length, wrong, answers, attempt };
-      u.results = u.results || {};
-      (u.results[tid] = u.results[tid] || []).push({ score, correct, total: qs.length, ts: rec.ts, answers: P.answers, attempt });
-      delete u.progress[tid];
-      save();
-      submitResult(rec);
+    function grade(timeUp) {
+      stopTick();
+      gradeTopic(u, tid, P, timeUp);
       go("#/result/" + tid + "/new");
     }
 
+    const tick = () => {
+      const left = timeLeft(P);
+      const el = $("#tLeft");
+      if (!el) { stopTick(); return; }
+      el.textContent = fmtLeft(left);
+      $("#timer").classList.toggle("warn", left <= 5 * 60000);
+      if (left <= 0) { closeModal(); closeMap(); grade(true); }
+    };
+    TICK = setInterval(tick, 1000);
+    tick();
     render();
   }
 
@@ -410,6 +591,7 @@
             <div style="flex:1;min-width:220px">
               <div class="muted small">${t.ico} ${esc(t.name)}${list.length > 1 ? ` · ניסיון ${list.length}` : ""}</div>
               <h1 style="font-size:28px;margin-top:4px">${isNew ? msg : "הציון שלך בנושא"}</h1>
+              ${r.timeUp ? `<div class="notice" style="margin:6px 0">⏱ הזמן הסתיים, והשאלון הוגש אוטומטית עם התשובות שסומנו עד אז.</div>` : ""}
               <div>ענית נכון על <b>${r.correct}</b> מתוך <b>${r.total}</b> שאלות.</div>
               ${list.length > 1 ? `<div class="small muted" style="margin-top:4px">ניסיונות קודמים: ${list.slice(0, -1).map(x => x.score).join(" · ")}</div>` : ""}
               <div class="small muted" style="margin-top:4px">${done}/9 נושאים הושלמו</div>
@@ -443,7 +625,7 @@
     const b2 = $("#toNext"); if (b2) b2.onclick = () => go("#/quiz/" + nextTopic.id);
     $("#toHome").onclick = () => go("#/home");
     const rt = $("#retake");
-    if (rt) rt.onclick = () => confirmBox("תרגול נוסף", "לפתוח את השאלון מחדש? הציון הקודם נשמר, והניסיון החדש יירשם גם הוא.", "התחלה", () => go("#/quiz/" + tid));
+    if (rt) rt.onclick = () => startQuiz(tid, true);
   }
 
   /* ---------- summary ---------- */
@@ -469,7 +651,7 @@
               <h2 style="font-size:24px">סיימת את כל 9 הנושאים! 🎉</h2>
               <div>הנושא החזק ביותר: <b>${esc(best.name)}</b></div>
               <div>כדאי לחזק: <b>${esc(worst.name)}</b></div>
-              <div class="small muted" style="margin-top:6px">הציונים נשלחו למפקדת הקורס. בהצלחה בבה"ד 1 – אחריי!</div>
+              <div class="small muted" style="margin-top:6px">הציונים נשלחו למפקדת הקורס.</div>
             </div>
           </div>
           <table class="scores">
@@ -531,8 +713,7 @@
 
   async function loadRows(key) {
     if (!CFG.SCRIPT_URL) return S.local.map(r => ({ ...r }));
-    const url = CFG.SCRIPT_URL + (CFG.SCRIPT_URL.includes("?") ? "&" : "?") + "action=results&key=" + encodeURIComponent(key) + "&t=" + Date.now();
-    const res = await fetch(url);
+    const res = await fetch(api({ action: "results", key }));
     const j = await res.json();
     if (!j.ok && j.error === "auth") return "auth";
     if (!j.ok) throw new Error(j.error || "שגיאה בשרת");
@@ -567,6 +748,7 @@
         <div style="display:flex;gap:8px;flex-wrap:wrap">
           <button class="btn btn-light" id="refresh">↻ רענון</button>
           <button class="btn btn-primary" id="csv">⬇ ייצוא לאקסל</button>
+          <button class="btn btn-danger" id="resetAll">⟲ איפוס כללי</button>
         </div>
       </div>
       ${!CFG.SCRIPT_URL ? `<div class="notice">האתר עדיין לא מחובר לגיליון Google, ולכן מוצגות רק תוצאות שהוגשו מהמכשיר הזה. אחרי החיבור (ראו קובץ ההוראות) יוצגו כאן התוצאות של כל החניכים מכל המכשירים.</div>` : ""}
@@ -584,6 +766,7 @@
       <div id="admBody"></div>`;
     $("#refresh").onclick = renderAdmin;
     $("#csv").onclick = () => exportCSV(people);
+    $("#resetAll").onclick = resetAllDialog;
     app.querySelectorAll(".tab").forEach(b => b.onclick = () => { ADM.tab = b.dataset.tab; drawAdmin(); });
     if (ADM.tab === "table") drawTable(people); else drawMiss();
   }
@@ -634,16 +817,64 @@
   function personDetail(p) {
     const m = openModal(`<h2>${esc(p.name)} <span class="muted small">· מ.א ${esc(p.pn)}</span></h2>
       <div class="small muted">ממוצע: ${p.avg == null ? "–" : p.avg} · הושלמו ${p.done}/9</div>
-      <table class="scores" style="margin-top:10px"><thead><tr><th>נושא</th><th>ניסיונות (ציון · תאריך)</th><th>שגויות בניסיון האחרון</th></tr></thead><tbody>
+      <table class="scores" style="margin-top:10px"><thead><tr><th>נושא</th><th>ניסיונות (ציון · תאריך)</th><th>שגויות בניסיון האחרון</th><th></th></tr></thead><tbody>
       ${TOPICS.map(t => {
         const at = p.topics[t.id] || [];
         const last = at[at.length - 1];
         return `<tr><td>${esc(t.name)}</td>
           <td>${at.length ? at.map(a => `<span class="sc ${scoreClass(a.score)}">${a.score}</span> <span class="small muted">${fmtDate(a.ts)}</span>`).join("<br>") : `<span class="muted">טרם הוגש</span>`}</td>
-          <td class="small">${last ? (last.wrong && last.wrong.length ? "שאלות " + last.wrong.join(", ") : "אין 🎯") : ""}</td></tr>`;
+          <td class="small">${last ? (last.wrong && last.wrong.length ? "שאלות " + last.wrong.join(", ") : "אין 🎯") : ""}</td>
+          <td>${at.length ? `<button class="btn-mini" data-rt="${t.id}">⟲ איפוס</button>` : ""}</td></tr>`;
       }).join("")}</tbody></table>
-      <div class="acts"><button class="btn btn-light" id="mClose">סגירה</button></div>`, true);
+      <div class="acts"><button class="btn btn-light" id="mClose">סגירה</button><button class="btn btn-danger" id="mResetP">⟲ איפוס כל הנושאים של ${esc(p.name)}</button></div>`, true);
     $("#mClose", m).onclick = closeModal;
+    $("#mResetP", m).onclick = () => resetDialog(p.pn, "*", `כל הנושאים של <b>${esc(p.name)}</b>`);
+    m.querySelectorAll("[data-rt]").forEach(b => b.onclick = () => resetDialog(p.pn, b.dataset.rt, `הנושא <b>${esc(topicById(b.dataset.rt).name)}</b> של <b>${esc(p.name)}</b>`));
+  }
+
+  /* ---------- admin: איפוס ---------- */
+  const RESET_NOTE = "הציונים יוסרו מהדוח ויועברו ללשונית \"ארכיון איפוסים\" בגיליון (לא נמחקים לגמרי). אצל החניכים ההתקדמות והציונים יתאפסו בכניסה הבאה לאתר, וגם שאלון פתוח יתחיל מחדש.";
+  async function adminReset(pn, topic) {
+    if (!CFG.SCRIPT_URL) {   // מצב בדיקה: רק המכשיר הזה
+      const ts = new Date().toISOString();
+      S.local = S.local.filter(r => !((pn === "*" || r.pn === pn) && (topic === "*" || r.topic === topic)));
+      Object.keys(S.users).forEach(x => { if (pn === "*" || x === pn) applyResets(x, [{ ts, topic }]); });
+      save();
+      return { ok: true };
+    }
+    const key = sessionStorage.getItem("suphere_admin");
+    const j = await (await fetch(api({ action: "reset", key, pn, topic }))).json();
+    if (j && j.service) throw new Error("update");
+    if (!j || !j.ok) throw new Error(j && j.error === "auth" ? "סיסמה שגויה" : (j && j.error) || "שגיאה בשרת");
+    return j;
+  }
+  async function runReset(pn, topic) {
+    try {
+      const j = await adminReset(pn, topic);
+      closeModal();
+      toast(j.moved != null ? `האיפוס בוצע (${j.moved} הגשות הועברו לארכיון)` : "האיפוס בוצע");
+      renderAdmin();
+    } catch (e) {
+      if (e.message === "update") {
+        openModal(`<h2>צריך לעדכן את הקוד בגיליון</h2><p>האיפוס דורש את הגרסה החדשה של הקוד ב-Apps Script. ההוראות (כ-2 דקות) נמצאות בדף ההוראות, בחלק "עדכון הקוד".</p>
+          <div class="acts"><a class="btn btn-primary" href="guide.html#update" target="_blank" rel="noopener">לדף ההוראות</a><button class="btn btn-light" id="mNo">סגירה</button></div>`);
+        $("#mNo").onclick = closeModal;
+      } else { closeModal(); toast("האיפוס נכשל: " + e.message); }
+    }
+  }
+  function resetDialog(pn, topic, label) {
+    const m = openModal(`<h2>איפוס התקדמות</h2><p>לאפס את ${label}?</p><p class="small muted">${esc(RESET_NOTE)}</p>
+      <div class="acts"><button class="btn btn-danger" id="mOk">איפוס</button><button class="btn btn-light" id="mNo">ביטול</button></div>`);
+    $("#mNo", m).onclick = closeModal;
+    $("#mOk", m).onclick = e => { e.target.disabled = true; e.target.textContent = "מאפס…"; runReset(pn, topic); };
+  }
+  function resetAllDialog() {
+    const m = openModal(`<h2>איפוס כללי – כל החניכים</h2><p>הפעולה מאפסת את <b>כל הציונים וכל ההתקדמות של כל החניכים</b>, למשל לפני מחזור חדש.</p><p class="small muted">${esc(RESET_NOTE)}</p>
+      <div class="field"><label for="mConf">כדי לאשר, הקלידו: איפוס</label><input id="mConf" autocomplete="off"></div>
+      <div class="acts"><button class="btn btn-danger" id="mOk" disabled>איפוס כל החניכים</button><button class="btn btn-light" id="mNo">ביטול</button></div>`);
+    $("#mNo", m).onclick = closeModal;
+    $("#mConf", m).oninput = e => { $("#mOk", m).disabled = e.target.value.trim() !== "איפוס"; };
+    $("#mOk", m).onclick = e => { e.target.disabled = true; e.target.textContent = "מאפס…"; runReset("*", "*"); };
   }
 
   function drawMiss() {
