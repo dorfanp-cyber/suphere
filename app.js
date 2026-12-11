@@ -260,7 +260,11 @@
     const qs = questions(tid);
     if (lastScore(u, tid) != null && !CFG.ALLOW_RETAKE) { go("#/result/" + tid); return; }
     u.progress = u.progress || {};
+    // שמירת התקדמות לפי מספר שאלה: אם מספר השאלות בנושא השתנה, מתחילים מחדש
+    if (u.progress[tid] && u.progress[tid].n != null && u.progress[tid].n !== qs.length) delete u.progress[tid];
+    if (u.progress[tid] && u.progress[tid].n == null && tid === "ch9") delete u.progress[tid];
     const P = u.progress[tid] = u.progress[tid] || { answers: {}, flags: [], idx: 0 };
+    P.n = qs.length;
     if (P.idx >= qs.length) P.idx = 0;
     save();
 
