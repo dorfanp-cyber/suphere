@@ -107,7 +107,7 @@
   </div>
 </main>
 <script>
-fetch("apps-script/Code.gs?v=2", { cache: "no-store" }).then(r => r.text()).then(t => {
+fetch("apps-script/Code.gs?v=3", { cache: "no-store" }).then(r => r.text()).then(t => {
   document.getElementById("code").textContent = t;
   const copy = msgId => async () => {
     try { await navigator.clipboard.writeText(t); document.getElementById(msgId).textContent = "הועתק ✓"; }

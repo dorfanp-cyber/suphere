@@ -1,5 +1,5 @@
 /**
- * sUPhere – שרת התוצאות (Google Apps Script) · גרסה 2
+ * sUPhere – שרת התוצאות (Google Apps Script) · גרסה 3
  * מדביקים את הקובץ הזה ב: גיליון Google ← תוספים (Extensions) ← Apps Script
  * ומשנים את הסיסמה בשורה הבאה. זו הסיסמה של מסך הבקרה.
  *
@@ -164,7 +164,7 @@ function doGet(e) {
     return json_({ ok: true, resets: resets, results: results, progress: readProg_(ps, progRow_(ps, pn)) });
   }
 
-  if (p.action !== "results" && p.action !== "reset") return json_({ ok: true, service: "suphere", version: 2 });
+  if (p.action !== "results" && p.action !== "reset") return json_({ ok: true, service: "suphere", version: 3 });
   if (p.key !== ADMIN_KEY) return json_({ ok: false, error: "auth" });
 
   // איפוס: העברת ההגשות לארכיון, מחיקת ההתקדמות ורישום האיפוס לסנכרון במכשירים
@@ -208,7 +208,9 @@ function doGet(e) {
       correct: Number(r[6]),
       total: Number(r[7]),
       wrong: String(r[8]),
-      attempt: Number(r[9]) || 1
+      attempt: Number(r[9]) || 1,
+      answers: String(r[10]),
+      id: String(r[11])
     };
   });
   return json_({ ok: true, rows: rows });

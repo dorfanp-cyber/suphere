@@ -571,6 +571,31 @@
     render();
   }
 
+  // סקירת שאלון: מה סומן מול התשובה הנכונה (גם לחניך וגם למסך הבקרה)
+  function reviewHTML(qs, ans, you) {
+    return `<div class="review">${qs.map((q, k) => {
+      const sel = ans[k] || [];
+      const cs = correctSet(q);
+      const good = sameSet(sel.slice().sort(), cs);
+      return `<div class="rv ${good ? "good" : "wrong"}">
+        <div class="rq">${good ? "✅" : "❌"} ${k + 1}. ${esc(q.q)}</div>
+        ${q.o.map((o, j) => {
+          const isC = cs.includes(j), isS = sel.includes(j);
+          const cls = isC ? "correct" : isS ? "chosen-wrong" : "";
+          const tag = isC && isS ? "✓ " + you : isC ? "התשובה הנכונה" : isS ? you : "";
+          return `<div class="ro ${cls}"><b>${LETTERS[j]}.</b> <span>${esc(o)}</span>${tag ? `<span class="tag">${tag}</span>` : ""}</div>`;
+        }).join("")}
+        ${!sel.length ? `<div class="small" style="color:var(--bad);margin-top:4px">לא נענתה</div>` : ""}
+      </div>`;
+    }).join("")}</div>`;
+  }
+  // תשובות של הגשה: מערך אותיות (במכשיר) או טקסט "א|בג||ד" (מהגיליון)
+  function answersOf(row) {
+    if (Array.isArray(row.answers)) return parseAns(row.answers.join("|"));
+    if (typeof row.answers === "string" && row.answers !== "undefined") return parseAns(row.answers);
+    return null;
+  }
+
   /* ---------- result ---------- */
   function renderResult(tid) {
     const u = me();
@@ -605,21 +630,7 @@
         </div>
         ${CFG.SHOW_ANSWERS_AFTER ? `<h2 style="margin:22px 0 4px;font-size:20px">סקירת תשובות</h2>
         <div class="small muted">ירוק – התשובה הנכונה · אדום – תשובה שסימנת ואינה נכונה</div>
-        <div class="review">${qs.map((q, k) => {
-          const sel = (r.answers && r.answers[k]) || [];
-          const cs = correctSet(q);
-          const good = sameSet(sel.slice().sort(), cs);
-          return `<div class="rv ${good ? "good" : "wrong"}">
-            <div class="rq">${good ? "✅" : "❌"} ${k + 1}. ${esc(q.q)}</div>
-            ${q.o.map((o, j) => {
-              const isC = cs.includes(j), isS = sel.includes(j);
-              const cls = isC ? "correct" : isS ? "chosen-wrong" : "";
-              const tag = isC && isS ? "✓ סימנת" : isC ? "התשובה הנכונה" : isS ? "סימנת" : "";
-              return `<div class="ro ${cls}"><b>${LETTERS[j]}.</b> <span>${esc(o)}</span>${tag ? `<span class="tag">${tag}</span>` : ""}</div>`;
-            }).join("")}
-            ${!sel.length ? `<div class="small" style="color:var(--bad);margin-top:4px">לא נענתה</div>` : ""}
-          </div>`;
-        }).join("")}</div>` : ""}
+        ${reviewHTML(qs, r.answers || {}, "סימנת")}` : ""}
       </div>`;
     const b1 = $("#toSum"); if (b1) b1.onclick = () => go("#/summary");
     const b2 = $("#toNext"); if (b2) b2.onclick = () => go("#/quiz/" + nextTopic.id);
@@ -822,14 +833,39 @@
         const at = p.topics[t.id] || [];
         const last = at[at.length - 1];
         return `<tr><td>${esc(t.name)}</td>
-          <td>${at.length ? at.map(a => `<span class="sc ${scoreClass(a.score)}">${a.score}</span> <span class="small muted">${fmtDate(a.ts)}</span>`).join("<br>") : `<span class="muted">טרם הוגש</span>`}</td>
+          <td>${at.length ? at.map((a, n) => `<button class="attempt" data-ex="${t.id}:${n}" title="צפייה במבחן"><span class="sc ${scoreClass(a.score)}">${a.score}</span> <span class="small muted">${fmtDate(a.ts)}</span> <span class="small">🔍 צפייה</span></button>`).join("") : `<span class="muted">טרם הוגש</span>`}</td>
           <td class="small">${last ? (last.wrong && last.wrong.length ? "שאלות " + last.wrong.join(", ") : "אין 🎯") : ""}</td>
           <td>${at.length ? `<button class="btn-mini" data-rt="${t.id}">⟲ איפוס</button>` : ""}</td></tr>`;
       }).join("")}</tbody></table>
       <div class="acts"><button class="btn btn-light" id="mClose">סגירה</button><button class="btn btn-danger" id="mResetP">⟲ איפוס כל הנושאים של ${esc(p.name)}</button></div>`, true);
     $("#mClose", m).onclick = closeModal;
+    m.querySelectorAll("[data-ex]").forEach(b => b.onclick = () => { const [tid, n] = b.dataset.ex.split(":"); examView(p, tid, +n); });
     $("#mResetP", m).onclick = () => resetDialog(p.pn, "*", `כל הנושאים של <b>${esc(p.name)}</b>`);
     m.querySelectorAll("[data-rt]").forEach(b => b.onclick = () => resetDialog(p.pn, b.dataset.rt, `הנושא <b>${esc(topicById(b.dataset.rt).name)}</b> של <b>${esc(p.name)}</b>`));
+  }
+
+  // צפייה במבחן של חניך (לערעורים): מה סימן בכל שאלה מול התשובה הנכונה
+  function examView(p, tid, n) {
+    const t = topicById(tid), qs = questions(tid);
+    const at = p.topics[tid] || [], row = at[n];
+    if (!row) return;
+    const ans = answersOf(row);
+    let body;
+    if (!ans) {
+      body = `<div class="notice">כדי לראות את התשובות צריך לעדכן את הקוד בגיליון (בדף ההוראות, בחלק "עדכון הקוד").</div>`;
+    } else {
+      const now = qs.filter((q, k) => sameSet((ans[k] || []).slice().sort(), correctSet(q))).length;
+      const nowScore = Math.round((now / qs.length) * 100);
+      body = `${nowScore !== row.score || row.total !== qs.length ? `<div class="notice">לפי מפתח התשובות הנוכחי הציון הוא ${nowScore} (${now}/${qs.length}). המפתח או השאלות שונו אחרי ההגשה, והציון שנרשם בזמן ההגשה הוא ${row.score}.</div>` : ""}
+        <div class="small muted">ירוק – התשובה הנכונה · אדום – תשובה שהחניך סימן ואינה נכונה</div>
+        ${reviewHTML(qs, ans, "החניך סימן")}`;
+    }
+    const m = openModal(`<h2>${t.ico} ${esc(t.name)} · ${esc(p.name)}</h2>
+      <div class="small muted">מ.א ${esc(p.pn)} · ניסיון ${n + 1} מתוך ${at.length} · ${fmtDate(row.ts)} · ציון <b>${row.score}</b> (${row.correct}/${row.total})</div>
+      ${body}
+      <div class="acts no-print"><button class="btn btn-light" id="mBack">→ חזרה</button><button class="btn btn-light" id="mPrint">🖨️ הדפסה</button></div>`, true);
+    $("#mBack", m).onclick = () => personDetail(p);
+    $("#mPrint", m).onclick = () => window.print();
   }
 
   /* ---------- admin: איפוס ---------- */
